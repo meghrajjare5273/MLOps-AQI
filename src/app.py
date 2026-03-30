@@ -4,7 +4,7 @@ import pandas as pd
 from fastapi import FastAPI
 from pydantic import BaseModel
 from prophet import Prophet
-
+import uvicorn
 app = FastAPI(title="Stock Forecast API", version="1.0.0")
 
 with open("model.pkl", "rb") as f:
@@ -24,3 +24,7 @@ def predict(req: ForecastRequest):
     result   = forecast[["ds", "yhat", "yhat_lower", "yhat_upper"]].tail(req.days)
     result["ds"] = result["ds"].dt.strftime("%Y-%m-%d")
     return result.to_dict(orient="records")
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, port=8080)
