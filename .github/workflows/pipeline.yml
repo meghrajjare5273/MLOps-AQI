@@ -1,9 +1,8 @@
-# .github/workflows/aqi_pipeline.yml
-name: AQI Forecast Pipeline
+name: Stock Forecast Pipeline
 
 on:
   schedule:
-    - cron: "0 1 * * *" # runs daily at 1AM UTC (6:30 AM IST)
+    - cron: "30 20 * * *" # runs daily at 2:00 AM IST (20:30 UTC)
   workflow_dispatch: # manual trigger button in GitHub UI
 
 jobs:
@@ -19,15 +18,18 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install prophet pandas requests evidently dagshub mlflow plotly
+        run: pip install prophet pandas yfinance evidently dagshub mlflow huggingface_hub
 
-      - name: Ingest AQI Data
-        run: python src/ingest.py # saves data/aqi.csv
+      - name: Ingest Stock Data
+        env:
+          TICKER: ${{ vars.TICKER || 'TCS.NS' }}
+        run: python src/ingest.py # saves src/data/stock.csv + reference/current splits
 
       - name: Train Model + Log to DagsHub MLflow
         env:
-          DAGSHUB_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
-        run: python src/train.py # logs metrics, saves model.pkl
+          DAGSHUB_USER_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
+          TICKER: ${{ vars.TICKER || 'TCS.NS' }}
+        run: python src/train.py # logs rmse/mae/mape metrics, saves model.pkl
 
       - name: Run Drift Detection
         run: python src/drift.py # generates reports/drift.html
@@ -41,12 +43,12 @@ jobs:
       - name: Push Model to Hugging Face Hub
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python src/push_model.py # uploads model.pkl to HF Hub
+        run: python src/push_model.py # uploads model.pkl to meghrajjare5273/stock-forecast
 
       - name: Commit updated data to repo
         run: |
           git config user.email "actions@github.com"
           git config user.name "GitHub Actions"
-          git add data/aqi.csv
-          git commit -m "Auto: AQI data update $(date +%Y-%m-%d)" || exit 0
+          git add src/data/stock.csv src/data/stock_reference.csv src/data/stock_current.csv
+          git commit -m "Auto: Stock data update $(date +%Y-%m-%d)" || exit 0
           git push
