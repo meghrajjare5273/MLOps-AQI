@@ -19,7 +19,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install prophet pandas requests evidently dagshub mlflow
+        run: pip install prophet pandas requests evidently dagshub mlflow plotly
 
       - name: Ingest AQI Data
         run: python src/ingest.py # saves data/aqi.csv
