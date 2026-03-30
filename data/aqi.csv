@@ -1,2 +1,0 @@
-ds,y,aqi_cpcb,aqi_sub_pm2_5,aqi_sub_pm10,aqi_sub_no2,aqi_sub_so2,aqi_sub_o3,aqi_sub_co,co,no2,o3,so2,pm2_5,pm10,us_epa_index,gb_defra_index,temperature,humidity,wind_speed,wind_dir,pressure,precip,cloudcover,visibility,uv_index,feelslike,location_name,observation_time
-2026-03-30,165.06,165.06,29.58,22.95,5.19,10.81,165.06,11.84,236.85,4.15,144,8.65,17.75,22.95,2,2,26,52,7,NW,1012,0,13,10,0,27,Pune,04:08 PM
