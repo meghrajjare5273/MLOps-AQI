@@ -1,0 +1,52 @@
+# .github/workflows/aqi_pipeline.yml
+name: AQI Forecast Pipeline
+
+on:
+  schedule:
+    - cron: "0 1 * * *" # runs daily at 1AM UTC (6:30 AM IST)
+  workflow_dispatch: # manual trigger button in GitHub UI
+
+jobs:
+  train-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install prophet pandas requests evidently dagshub mlflow
+
+      - name: Ingest AQI Data
+        run: python src/ingest.py # saves data/aqi.csv
+
+      - name: Train Model + Log to DagsHub MLflow
+        env:
+          DAGSHUB_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
+        run: python src/train.py # logs metrics, saves model.pkl
+
+      - name: Run Drift Detection
+        run: python src/drift.py # generates reports/drift.html
+
+      - name: Upload Drift Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-report
+          path: reports/drift.html
+
+      - name: Push Model to Hugging Face Hub
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python src/push_model.py # uploads model.pkl to HF Hub
+
+      - name: Commit updated data to repo
+        run: |
+          git config user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+          git add data/aqi.csv
+          git commit -m "Auto: AQI data update $(date +%Y-%m-%d)" || exit 0
+          git push
