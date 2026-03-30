@@ -3,36 +3,51 @@ name: Stock Forecast Pipeline
 on:
   schedule:
     - cron: "30 20 * * *" # runs daily at 2:00 AM IST (20:30 UTC)
-  workflow_dispatch: # manual trigger button in GitHub UI
+  workflow_dispatch:
 
 jobs:
   train-and-deploy:
     runs-on: ubuntu-latest
 
+    permissions:
+      contents: write # ← required to push commits back to a private repo
+
     steps:
       - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }} # ← authenticates git push on private repo
+          fetch-depth: 0 # ← full history, avoids shallow clone push errors
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+
+      - name: Cache pip dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
 
       - name: Install dependencies
-        run: pip install prophet pandas yfinance evidently dagshub mlflow huggingface_hub
+        run: pip install -r requirements.txt
 
       - name: Ingest Stock Data
         env:
           TICKER: ${{ vars.TICKER || 'TCS.NS' }}
-        run: python src/ingest.py # saves src/data/stock.csv + reference/current splits
+        run: python src/ingest.py
 
       - name: Train Model + Log to DagsHub MLflow
         env:
           DAGSHUB_USER_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
           TICKER: ${{ vars.TICKER || 'TCS.NS' }}
-        run: python src/train.py # logs rmse/mae/mape metrics, saves model.pkl
+        run: python src/train.py
 
       - name: Run Drift Detection
-        run: python src/drift.py # generates reports/drift.html
+        run: python src/drift.py
 
       - name: Upload Drift Report
         uses: actions/upload-artifact@v4
@@ -43,12 +58,15 @@ jobs:
       - name: Push Model to Hugging Face Hub
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python src/push_model.py # uploads model.pkl to meghrajjare5273/stock-forecast
+          TICKER: ${{ vars.TICKER || 'TCS.NS' }}
+        run: python src/push_model.py
 
       - name: Commit updated data to repo
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # ← scoped explicitly for the push step
         run: |
           git config user.email "actions@github.com"
           git config user.name "GitHub Actions"
           git add src/data/stock.csv src/data/stock_reference.csv src/data/stock_current.csv
-          git commit -m "Auto: Stock data update $(date +%Y-%m-%d)" || exit 0
-          git push
+          git diff --staged --quiet || git commit -m "Auto: Stock data update $(date +%Y-%m-%d)"
+          git push origin HEAD:${{ github.ref_name }}
