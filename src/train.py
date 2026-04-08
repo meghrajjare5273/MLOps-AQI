@@ -1,4 +1,5 @@
 # src/train.py
+import math
 import os
 import time
 import pickle
@@ -29,7 +30,7 @@ df = pd.read_csv("src/data/stock.csv")
 df["ds"] = pd.to_datetime(df["ds"])
 
 
-# ── Pyfunc wrapper for Prophet (correct MLflow flavor) ────────────────────
+# ── Pyfunc wrapper for Prophet ─────────────────────────────────────────────
 class ProphetWrapper(mlflow.pyfunc.PythonModel):
     def load_context(self, context):
         with open(context.artifacts["model_pkl"], "rb") as f:
@@ -40,6 +41,27 @@ class ProphetWrapper(mlflow.pyfunc.PythonModel):
         future = self.model.make_future_dataframe(periods=days)
         fc     = self.model.predict(future)
         return fc[["ds", "yhat", "yhat_lower", "yhat_upper"]].tail(days)
+
+
+# ── FIX 1: NaN/Inf guard — DagsHub rejects non-finite metric values ────────
+def safe_metrics(d: dict) -> dict:
+    return {
+        k: v for k, v in d.items()
+        if isinstance(v, (int, float)) and math.isfinite(float(v))
+    }
+
+
+# ── FIX 2: Retry wrapper — handles transient DagsHub API failures ──────────
+def log_model_with_retry(retries: int = 3, delay: int = 15, **kwargs):
+    for attempt in range(1, retries + 1):
+        try:
+            return mlflow.pyfunc.log_model(**kwargs)
+        except Exception as e:
+            print(f"log_model attempt {attempt}/{retries} failed: {e}")
+            if attempt < retries:
+                time.sleep(delay)
+            else:
+                raise
 
 
 # ── Fetch last run's RMSE for delta tracking ──────────────────────────────
@@ -59,7 +81,7 @@ def get_last_rmse(ticker: str) -> float | None:
     return None
 
 
-# ── Drift results (inline, attached to the same MLflow run) ──────────────
+# ── Drift results (inline, attached to the same MLflow run) ───────────────
 def read_drift_results() -> dict:
     try:
         from evidently import Report, Dataset, DataDefinition
@@ -96,12 +118,12 @@ def read_drift_results() -> dict:
 price_latest     = float(df["y"].iloc[-1])
 price_30d_ago    = float(df[df["ds"] >= df["ds"].max() - pd.Timedelta(days=30)]["y"].iloc[0])
 price_change_30d = round((price_latest - price_30d_ago) / price_30d_ago * 100, 4)
-price_volatility = round(df["y"].pct_change().std() * 100, 4)
+# FIX 3: fill_method=None suppresses the pandas FutureWarning from pct_change()
+price_volatility = round(df["y"].pct_change(fill_method=None).std() * 100, 4)
 date_range_days  = (df["ds"].max() - df["ds"].min()).days
 missing_values   = int(df["y"].isna().sum())
 
 run_name = f"{TICKER} | {RUN_DATE} | {EXCHANGE}"
-
 
 with mlflow.start_run(run_name=run_name) as run:
 
@@ -131,12 +153,12 @@ with mlflow.start_run(run_name=run_name) as run:
         "missing_values":           missing_values,
     })
 
-    # ── Data quality metrics ──────────────────────────────────────────────
-    mlflow.log_metrics({
+    # ── Data quality metrics (guarded against NaN/Inf) ────────────────────
+    mlflow.log_metrics(safe_metrics({
         "data_price_latest":         price_latest,
         "data_price_change_30d_pct": price_change_30d,
         "data_price_volatility_pct": price_volatility,
-    })
+    }))
 
     # ── Train ─────────────────────────────────────────────────────────────
     t_start = time.time()
@@ -158,22 +180,22 @@ with mlflow.start_run(run_name=run_name) as run:
     cv_df["horizon_days"] = cv_df["horizon"].dt.days
 
     for metric in ["rmse", "mae", "mape"]:
-        mlflow.log_metrics({
+        mlflow.log_metrics(safe_metrics({
             f"{metric}_mean": round(metrics[metric].mean(), 4),
             f"{metric}_std":  round(metrics[metric].std(),  4),
             f"{metric}_min":  round(metrics[metric].min(),  4),
             f"{metric}_max":  round(metrics[metric].max(),  4),
-        })
+        }))
 
     for horizon, label in [(7, "7d"), (14, "14d"), (30, "30d")]:
         bucket = cv_df[cv_df["horizon_days"] <= horizon]
         if not bucket.empty:
             bm = performance_metrics(bucket)
-            mlflow.log_metrics({
+            mlflow.log_metrics(safe_metrics({
                 f"rmse_{label}": round(bm["rmse"].mean(), 4),
                 f"mae_{label}":  round(bm["mae"].mean(),  4),
                 f"mape_{label}": round(bm["mape"].mean(), 4),
-            })
+            }))
 
     print(
         f"RMSE: {metrics['rmse'].mean():.2f} ± {metrics['rmse'].std():.2f} | "
@@ -197,7 +219,7 @@ with mlflow.start_run(run_name=run_name) as run:
     # ── Drift metrics ─────────────────────────────────────────────────────
     drift = read_drift_results()
     if drift:
-        mlflow.log_metrics(drift)
+        mlflow.log_metrics(safe_metrics(drift))
         print(f"Drift detected: {bool(drift['drift_detected'])} | p-value: {drift['drift_p_value']:.4f}")
 
     # ── Artifact: forecast chart ──────────────────────────────────────────
@@ -243,15 +265,32 @@ with mlflow.start_run(run_name=run_name) as run:
     if os.path.exists("reports/drift.html"):
         mlflow.log_artifact("reports/drift.html", artifact_path="drift")
 
-    # ── Model registration (pyfunc — correct flavor for Prophet) ─────────
+    # ── Log model artifact ────────────────────────────────────────────────
     pickle.dump(model, open("model.pkl", "wb"))
 
-    mlflow.pyfunc.log_model(
+    # FIX 4: registered_model_name removed from log_model to prevent
+    # mlflow.log-model.history tag growing beyond DagsHub's 8000-char limit.
+    # Model is registered separately below via MlflowClient.
+    model_info = log_model_with_retry(
+        retries=3,
+        delay=15,
         name="prophet-model",
         python_model=ProphetWrapper(),
         artifacts={"model_pkl": "model.pkl"},
-        registered_model_name=f"stock-prophet-{TICKER.replace('.', '-').lower()}",
         pip_requirements=["prophet", "pandas"],
+    )
+
+    # ── FIX 4 (cont.): Register model version via client ─────────────────
+    model_name = f"stock-prophet-{TICKER.replace('.', '-').lower()}"
+    client = mlflow.tracking.MlflowClient()
+    try:
+        client.create_registered_model(model_name)
+    except Exception:
+        pass  # model already exists in registry — safe to ignore
+    client.create_model_version(
+        name=model_name,
+        source=model_info.model_uri,
+        run_id=run.info.run_id,
     )
 
     print(f"✅ Run complete: {run.info.run_id}")
