@@ -47,6 +47,7 @@ var/
 *.egg-info/
 .installed.cfg
 *.whl
+*.pkl
 
 # Unit test and coverage
 htmlcov/
