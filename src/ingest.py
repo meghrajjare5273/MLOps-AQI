@@ -15,7 +15,7 @@ TICKERS = {
     "HCLTECH.NS":    "HCL Technologies",
 }
 
-os.makedirs("src/data/stocks", exist_ok=True)
+os.makedirs("data/stocks", exist_ok=True)
 
 all_frames = []
 
@@ -29,7 +29,7 @@ for ticker, name in TICKERS.items():
         df["name"]   = name
 
         safe = ticker.replace(".", "_")
-        df.to_csv(f"src/data/stocks/{safe}.csv", index=False)
+        df.to_csv(f"data/stocks/{safe}.csv", index=False)
         all_frames.append(df)
         print(f"✓ {ticker} — {name} — {len(df)} rows")
     except Exception as e:
@@ -37,22 +37,22 @@ for ticker, name in TICKERS.items():
 
 # Combined CSV — useful for exploratory analysis
 combined = pd.concat(all_frames, ignore_index=True)
-combined.to_csv("src/data/stocks/all.csv", index=False)
+combined.to_csv("data/stocks/all.csv", index=False)
 
 # Per-ticker reference / current split for drift detection
 for ticker in TICKERS:
     safe   = ticker.replace(".", "_")
     single = pd.read_csv(
-        f"src/data/stocks/{safe}.csv",
+        f"data/stocks/{safe}.csv",
         parse_dates=["ds"]
     )[["ds", "y"]]
 
     cutoff = single["ds"].max() - pd.Timedelta(days=30)
     single[single["ds"] <= cutoff].tail(60).to_csv(
-        f"src/data/stocks/{safe}_reference.csv", index=False
+        f"data/stocks/{safe}_reference.csv", index=False
     )
     single[single["ds"] > cutoff].to_csv(
-        f"src/data/stocks/{safe}_current.csv", index=False
+        f"data/stocks/{safe}_current.csv", index=False
     )
 
 print(f"\n✅ {len(combined)} rows ingested across {len(TICKERS)} tickers.")
