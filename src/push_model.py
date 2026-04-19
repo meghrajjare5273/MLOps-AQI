@@ -1,10 +1,23 @@
+"""
+push_model.py — Upload retrained Prophet models to HuggingFace Hub.
+
+Security fix [F3]:
+  Token is now read from the HF_TOKEN environment variable, which is
+  injected by GitHub Actions from a repository secret.
+  NEVER hardcode the token in source code.
+
+  To set the secret:
+    GitHub → repo Settings → Secrets and variables → Actions → New secret
+    Name: HF_TOKEN   |   Value: your HuggingFace write token (hf_...)
+"""
+
 import os
 import pickle
-from datetime import datetime
+from datetime import datetime, timezone
 from huggingface_hub import HfApi, ModelCard, ModelCardData
 
 REPO_ID  = "meghrajjare5273/stock-forecast"
-RUN_DATE = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+RUN_DATE = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 TICKERS = {
     "TCS.NS":        "Tata Consultancy Services",
@@ -19,7 +32,16 @@ TICKERS = {
     "HCLTECH.NS":    "HCL Technologies",
 }
 
-api = HfApi(token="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")
+# [F3] Read token from environment — raises a clear error if missing
+hf_token = os.environ.get("HF_TOKEN")
+if not hf_token:
+    raise EnvironmentError(
+        "HF_TOKEN environment variable is not set.\n"
+        "In GitHub Actions: add it as a repository secret.\n"
+        "Locally: export HF_TOKEN=hf_..."
+    )
+
+api = HfApi(token=hf_token)
 
 # Create repo once if it doesn't exist
 api.create_repo(repo_id=REPO_ID, repo_type="model", exist_ok=True, private=False)
@@ -77,7 +99,7 @@ closing prices for 10 NSE blue-chip stocks.
 ## Usage
 
 ```python
-import pickle, requests
+import pickle
 from huggingface_hub import hf_hub_download
 from prophet import Prophet
 
@@ -100,5 +122,5 @@ print(forecast[["ds", "yhat", "yhat_lower", "yhat_upper"]].tail(30))
 - Last updated: {RUN_DATE}
 """
 
-ModelCard(card_content).push_to_hub(REPO_ID, token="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")
-print(f"\nModel card updated. Pushed {len(pushed)}/{len(TICKERS)} models.")
+ModelCard(card_content).push_to_hub(REPO_ID, token=hf_token)
+print(f"\n✅ Pushed {len(pushed)} model(s): {pushed}")
