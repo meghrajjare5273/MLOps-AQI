@@ -12,29 +12,81 @@ on:
 
 env:
   PYTHON_VERSION: "3.11"
+  # Single venv path reused by every job via cache restore
+  VENV_PATH: .venv
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────
-  # JOB 1 — Ingest
+  # JOB 0 — Build & cache the shared virtualenv ONCE
+  # Every downstream job restores this cache instead of running pip install.
+  # Cache key = hash of requirements.txt, so it is only rebuilt when deps change.
   # ─────────────────────────────────────────────────────────────────────────
-  ingest:
-    name: "Ingest: Fetch 5y price data"
+  setup:
+    name: "Setup: Build shared virtualenv"
     runs-on: ubuntu-latest
+    outputs:
+      cache-key: ${{ steps.cache-key.outputs.key }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip # caches ~/.cache/pip between runs
 
-      # FIX 1 — install once per job; pip cache avoids re-downloading wheels
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Compute cache key
+        id: cache-key
+        run: |
+          echo "key=venv-${{ env.PYTHON_VERSION }}-${{ hashFiles('requirements.txt') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore venv from cache
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.VENV_PATH }}
+          key: ${{ steps.cache-key.outputs.key }}
+
+      # Only runs when requirements.txt has changed (cache miss)
+      - name: Install dependencies into venv
+        if: steps.cache-restore.outputs.cache-hit != 'true'
+        run: |
+          python -m venv ${{ env.VENV_PATH }}
+          ${{ env.VENV_PATH }}/bin/pip install --upgrade pip
+          ${{ env.VENV_PATH }}/bin/pip install -r requirements.txt
+
+      - name: Save venv to cache
+        if: steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.VENV_PATH }}
+          key: ${{ steps.cache-key.outputs.key }}
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 1 — Ingest
+  # ─────────────────────────────────────────────────────────────────────────
+  ingest:
+    name: "Ingest: Fetch 5y price data"
+    runs-on: ubuntu-latest
+    needs: setup
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # Restore the pre-built venv — no pip install needed
+      - name: Restore venv from cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.VENV_PATH }}
+          key: ${{ needs.setup.outputs.cache-key }}
+          fail-on-cache-miss: true
 
       - name: Ingest price data
         working-directory: src
-        run: python ingest.py
+        run: |
+          source ../${{ env.VENV_PATH }}/bin/activate
+          python ingest.py
 
       - uses: actions/upload-artifact@v4
         with:
@@ -48,36 +100,39 @@ jobs:
   train:
     name: "Train: Prophet per ticker + MLflow"
     runs-on: ubuntu-latest
-    needs: ingest
+    needs: [setup, ingest]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Restore venv from cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.VENV_PATH }}
+          key: ${{ needs.setup.outputs.cache-key }}
+          fail-on-cache-miss: true
 
       - uses: actions/download-artifact@v4
         with:
           name: stock-data
           path: src/data/stocks/
 
-      # ── All original env vars preserved exactly ───────────────────────────
       - name: Train all models
         env:
           DAGSHUB_USER_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
           MLFLOW_TRACKING_USERNAME: ${{ secrets.DAGSHUB_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.DAGSHUB_TOKEN }}
         working-directory: src
-        run: python train.py
+        run: |
+          source ../${{ env.VENV_PATH }}/bin/activate
+          python train.py
 
       - uses: actions/upload-artifact@v4
         with:
           name: trained-models
-          # train.py writes to src/data/stocks/*_model.pkl
           path: src/data/stocks/*_model.pkl
           retention-days: 3
 
@@ -87,7 +142,7 @@ jobs:
   drift:
     name: "Drift Detection: Returns + Residuals"
     runs-on: ubuntu-latest
-    needs: [ingest, train]
+    needs: [setup, ingest, train]
     outputs:
       any_retrain: ${{ steps.drift-check.outputs.any_retrain }}
       retrain_tickers: ${{ steps.drift-check.outputs.retrain_tickers }}
@@ -97,10 +152,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Restore venv from cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.VENV_PATH }}
+          key: ${{ needs.setup.outputs.cache-key }}
+          fail-on-cache-miss: true
 
       - uses: actions/download-artifact@v4
         with:
@@ -112,11 +170,11 @@ jobs:
           name: trained-models
           path: src/data/stocks/
 
-      # drift.py writes to src/reports/ because working-directory is src/
       - name: Run drift detection
         id: drift-check
         working-directory: src
         run: |
+          source ../${{ env.VENV_PATH }}/bin/activate
           python drift.py
           python - <<'EOF'
           import json, os
@@ -137,12 +195,12 @@ jobs:
           retention-days: 14
 
   # ─────────────────────────────────────────────────────────────────────────
-  # JOB 4 — Push models to Hugging Face Hub (only when drift gate fires)
+  # JOB 4 — Push models to Hugging Face Hub
   # ─────────────────────────────────────────────────────────────────────────
   push:
     name: "Push Models to Hugging Face Hub"
     runs-on: ubuntu-latest
-    needs: [train, drift]
+    needs: [setup, train, drift]
     if: >
       needs.drift.outputs.any_retrain == 'true' ||
       github.event.inputs.skip_drift_gate == 'true'
@@ -152,34 +210,36 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Restore venv from cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.VENV_PATH }}
+          key: ${{ needs.setup.outputs.cache-key }}
+          fail-on-cache-miss: true
 
       - uses: actions/download-artifact@v4
         with:
           name: trained-models
           path: src/data/stocks/
 
-      # FIX 2 — correct script name (was "pushmodel.py", file is "push_model.py")
-      # FIX 3 — token now comes from env var; hardcoded token removed from source
       - name: Push models
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         working-directory: src
-        run: python push_model.py
+        run: |
+          source ../${{ env.VENV_PATH }}/bin/activate
+          python push_model.py
 
   # ─────────────────────────────────────────────────────────────────────────
   # JOB 5 — Commit updated CSVs back to repo
-  # FIX 4 — now depends on ingest (not push), so it always runs after data
-  #          is ingested, regardless of whether the drift gate fired.
+  # Depends on ingest+drift only — runs regardless of drift gate result.
   # ─────────────────────────────────────────────────────────────────────────
   commit-data:
     name: "Commit Updated CSVs back to repo"
     runs-on: ubuntu-latest
-    needs: [ingest, drift] # ← was: needs: push  (broken — never ran without retrain)
-    if: always() # ← always commit fresh data even when no retrain needed
+    needs: [ingest, drift]
+    if: always()
     permissions:
       contents: write
     steps:
@@ -198,7 +258,6 @@ jobs:
           git config user.email "actions@github.com"
           git config user.name  "GitHub Actions Bot"
           git add src/data/stocks/*.csv
-          # Only commit if there are actual changes — avoids empty commits
           git diff --staged --quiet || \
             git commit -m "chore(data): auto-update stock CSVs $(date -u '+%Y-%m-%d')"
           git push origin HEAD:${{ github.ref_name }}
