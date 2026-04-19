@@ -15,7 +15,7 @@ env:
 
 jobs:
   ingest:
-    name: "① Ingest — Fetch 5y price data"
+    name: "Ingest — Fetch 5y price data"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,11 +28,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: stock-data
-          path: src/data/stocks/
+          path: data/stocks/
           retention-days: 3
 
   train:
-    name: "② Train — Prophet per ticker + MLflow"
+    name: "Train — Prophet per ticker + MLflow"
     runs-on: ubuntu-latest
     needs: ingest
     steps:
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: stock-data
-          path: src/data/stocks/
+          path: data/stocks/
       - name: Train all models
         env:
           DAGSHUB_USER_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
@@ -55,11 +55,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: trained-models
-          path: src/data/stocks/*_model.pkl
+          path: data/stocks/*_model.pkl
           retention-days: 3
 
   drift:
-    name: "③ Drift Detection — Returns + Residuals"
+    name: "Drift Detection — Returns + Residuals"
     runs-on: ubuntu-latest
     needs: [ingest, train]
     outputs:
@@ -75,11 +75,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: stock-data
-          path: src/data/stocks/
+          path: data/stocks/
       - uses: actions/download-artifact@v4
         with:
           name: trained-models
-          path: src/data/stocks/
+          path: data/stocks/
       - name: Run drift detection
         id: drift-check
         run: |
@@ -103,7 +103,7 @@ jobs:
           retention-days: 14
 
   push:
-    name: "④ Push — Models to Hugging Face Hub"
+    name: "Push — Models to Hugging Face Hub"
     runs-on: ubuntu-latest
     needs: [train, drift]
     if: |
@@ -119,14 +119,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: trained-models
-          path: src/data/stocks/
+          path: data/stocks/
       - name: Push models
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python src/pushmodel.py
+        run: python src/push_model.py
 
   commit-data:
-    name: "⑤ Commit — Updated CSVs back to repo"
+    name: "Commit — Updated CSVs back to repo"
     runs-on: ubuntu-latest
     needs: push
     permissions:
@@ -139,7 +139,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: stock-data
-          path: src/data/stocks/
+          path: data/stocks/
       - name: Commit updated data
         run: |
           git config user.email "actions@github.com"
