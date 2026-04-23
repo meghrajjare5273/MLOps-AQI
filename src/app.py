@@ -1,9 +1,22 @@
+"""
+app.py — FastAPI serving layer for the enhanced Prophet stock forecasting models.
+
+Changes vs. the original:
+  • /predict now supplies regressors (volume, rsi_14, volatility_20) to the
+    future dataframe so Prophet can use them during inference. The last known
+    values are forward-filled for the forecast horizon (standard practice for
+    short-horizon extrapolation).
+  • /historical now returns the full feature set for richer front-end charting.
+  • Version bumped to 4.0.0.
+"""
+
 from contextlib import asynccontextmanager
 import os
 import pickle
 from datetime import datetime
 from pathlib import Path
 import json as _json
+import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,11 +28,7 @@ import uvicorn
 # ── Config ────────────────────────────────────────────────────────────────────
 REPO_ID = os.environ.get("HF_REPO_ID", "meghrajjare5273/stock-forecast")
 
-# Local model directory — resolve in priority order:
-#   1. MODEL_DIR env var (set this on any platform to a writable path)
-#   2. Sibling `models/` directory next to this file (works locally)
-#   3. System temp directory as last resort
-_script_dir = Path(__file__).parent
+_script_dir   = Path(__file__).parent
 _default_local = _script_dir / "models"
 
 MODEL_DIR = Path(os.environ.get("MODEL_DIR", str(_default_local)))
@@ -38,56 +47,48 @@ SUPPORTED_TICKERS: dict[str, str] = {
     "HCLTECH.NS":    "HCL Technologies",
 }
 
-# In-memory model store — populated at startup
-models: dict[str, Prophet] = {}
+# Regressor columns that the enhanced model expects
+REGRESSOR_COLS = ["volume", "rsi_14", "volatility_20"]
+
+models:    dict[str, Prophet]      = {}
+hist_data: dict[str, pd.DataFrame] = {}   # last-known feature values for inference
 
 
 def _load_model(ticker: str) -> Prophet:
-    """
-    Load a Prophet model for the given ticker.
-
-    Resolution order:
-      1. Local file in MODEL_DIR (put pre-trained .pkl files here for dev)
-      2. HuggingFace Hub download (production / CI) — version-aware cache,
-         re-downloads only when a new commit is pushed to the repo.
-    """
     safe      = ticker.replace(".", "_")
     local_pkl = MODEL_DIR / f"{safe}.pkl"
 
-    # ── Priority 1: local file already present ────────────────────────────────
     if local_pkl.exists():
         print(f"  ✓ {ticker} — loaded from local file ({local_pkl})")
         with open(local_pkl, "rb") as f:
             return pickle.load(f)
 
-    # ── Priority 2: download from HuggingFace Hub ─────────────────────────────
-    # hf_hub_download manages its own version-aware cache at:
-    #   $HF_HOME/hub/  (default ~/.cache/huggingface/hub/)
-    # Override with HF_HOME env var on any platform that needs a custom path.
-    # force_download=False (default) means: only re-download when the commit
-    # hash on the Hub differs from the locally cached version.
     print(f"  ↓ {ticker} — downloading from {REPO_ID} ...")
     cached_path = hf_hub_download(
         repo_id=REPO_ID,
         filename=f"{safe}.pkl",
         force_download=False,
     )
-
-    # Copy into MODEL_DIR so Priority 1 hits on the next startup
-    # (only helps on platforms with a persistent filesystem — ephemeral
-    #  platforms like Render free tier will re-download on next cold start,
-    #  which is fine and expected)
     try:
         local_pkl.write_bytes(Path(cached_path).read_bytes())
-        print(f"    → cached to {local_pkl}")
     except OSError:
-        pass  # read-only filesystem (some serverless platforms) — not fatal
+        pass
 
     with open(cached_path, "rb") as f:
         return pickle.load(f)
 
 
-# ── Startup: eager-load all models ───────────────────────────────────────────
+def _load_hist(ticker: str) -> pd.DataFrame:
+    """Load the full feature CSV for a ticker; used to seed regressors."""
+    safe     = ticker.replace(".", "_")
+    csv_path = _script_dir / "data" / "stocks" / f"{safe}.csv"
+    if not csv_path.exists():
+        return pd.DataFrame()
+    df = pd.read_csv(csv_path, parse_dates=["ds"])
+    df["ds"] = df["ds"].dt.normalize()
+    return df.sort_values("ds").reset_index(drop=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print(f"MODEL_DIR  : {MODEL_DIR}")
@@ -96,23 +97,22 @@ async def lifespan(app: FastAPI):
 
     for ticker in SUPPORTED_TICKERS:
         try:
-            models[ticker] = _load_model(ticker)
+            models[ticker]    = _load_model(ticker)
+            hist_data[ticker] = _load_hist(ticker)
         except Exception as e:
-            # Don't crash the entire server if one model fails —
-            # the /health endpoint will report which ones are missing
             print(f"  ✗ {ticker} failed: {e}")
 
     print(f"Ready — {len(models)}/{len(SUPPORTED_TICKERS)} models loaded.\n")
     yield
 
 
-# ── App ───────────────────────────────────────────────────────────────────────
 app = FastAPI(
     title="Stock Forecast API",
-    version="3.1.0",
+    version="4.0.0",
     description=(
-        "Prophet-based stock price forecasting for 10 NSE blue-chip stocks. "
-        "Each ticker has its own dedicated model."
+        "Enhanced Prophet-based stock price forecasting for 10 NSE blue-chip stocks. "
+        "Models use multiplicative seasonality, NSE holidays, and technical regressors "
+        "(volume, RSI-14, 20-day realised volatility)."
     ),
     lifespan=lifespan,
 )
@@ -146,22 +146,58 @@ class ForecastRequest(BaseModel):
 
 
 class ForecastPoint(BaseModel):
-    ds: str
-    yhat: float
-    yhat_lower: float
-    yhat_upper: float
+    ds:          str
+    yhat:        float
+    yhat_lower:  float
+    yhat_upper:  float
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+def _build_future_with_regressors(
+    model: Prophet,
+    df_hist: pd.DataFrame,
+    days: int,
+) -> pd.DataFrame:
+    """
+    Build the future dataframe and populate regressors.
+
+    Strategy: forward-fill the last known regressor values across the entire
+    forecast horizon. This is the standard short-horizon approach — it keeps
+    the signal from the most recent regime without extrapolating volatile
+    indicators blindly.
+    """
+    future = model.make_future_dataframe(periods=days, freq="B")
+
+    has_regressors = not df_hist.empty and all(
+        c in df_hist.columns for c in REGRESSOR_COLS
+    )
+
+    if has_regressors:
+        reg_df = df_hist[["ds"] + REGRESSOR_COLS].copy()
+        reg_df["ds"] = pd.to_datetime(reg_df["ds"]).dt.normalize()
+
+        # left-join historical regressors; future dates get NaN then ffill
+        future["ds"] = pd.to_datetime(future["ds"]).dt.normalize()
+        future = future.merge(reg_df, on="ds", how="left")
+        future[REGRESSOR_COLS] = future[REGRESSOR_COLS].ffill().bfill()
+    else:
+        # Fallback: zero-fill so the model still runs (regressors ~ neutral)
+        for col in REGRESSOR_COLS:
+            future[col] = 0.0
+
+    return future
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 @app.get("/health", tags=["Meta"])
 def health():
     return {
-        "status": "ok",
-        "models_loaded": len(models),
-        "model_dir": str(MODEL_DIR),
+        "status":            "ok",
+        "models_loaded":     len(models),
+        "model_dir":         str(MODEL_DIR),
         "supported_tickers": list(SUPPORTED_TICKERS.keys()),
-        "loaded_tickers": list(models.keys()),
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "loaded_tickers":    list(models.keys()),
+        "timestamp":         datetime.utcnow().isoformat() + "Z",
     }
 
 
@@ -180,8 +216,10 @@ def predict(req: ForecastRequest):
             status_code=503,
             detail=f"Model for '{req.ticker}' is not loaded. Check /health.",
         )
+
     model    = models[req.ticker]
-    future   = model.make_future_dataframe(periods=req.days, freq="B")
+    df_hist  = hist_data.get(req.ticker, pd.DataFrame())
+    future   = _build_future_with_regressors(model, df_hist, req.days)
     forecast = model.predict(future)
 
     result = forecast[["ds", "yhat", "yhat_lower", "yhat_upper"]].tail(req.days).copy()
@@ -205,27 +243,32 @@ def historical(ticker: str = "TCS.NS"):
             detail=f"Historical data for '{ticker}' not found. Run ingest.py first.",
         )
 
-    df = pd.read_csv(csv_path, parse_dates=["ds"])[["ds", "y"]].dropna().tail(90)
+    df = pd.read_csv(csv_path, parse_dates=["ds"]).tail(90)
     df["ds"] = df["ds"].dt.strftime("%Y-%m-%d")
-    df["y"]  = df["y"].round(2)
+
+    # round numeric columns for cleaner JSON
+    for col in ["y", "sma_20", "sma_50", "rsi_14", "volatility_20"]:
+        if col in df.columns:
+            df[col] = df[col].round(2)
+
     return {
         "ticker": ticker,
-        "name": SUPPORTED_TICKERS[ticker],
-        "data": df.to_dict(orient="records"),
+        "name":   SUPPORTED_TICKERS[ticker],
+        "data":   df.to_dict(orient="records"),
     }
 
 
 @app.get("/drift", tags=["Monitoring"])
 def drift_summary():
-    """Return the latest drift_summary.json produced by drift.py."""
     summary_path = _script_dir / "reports" / "drift_summary.json"
     if not summary_path.exists():
         raise HTTPException(
             status_code=404,
-            detail="Drift summary not found. Run drift.py first."
+            detail="Drift summary not found. Run drift.py first.",
         )
     with open(summary_path) as f:
         return _json.load(f)
+
 
 if __name__ == "__main__":
     uvicorn.run("app:app", host="0.0.0.0", port=8080, reload=True)
