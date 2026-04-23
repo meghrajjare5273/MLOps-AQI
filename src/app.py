@@ -3,7 +3,7 @@ import os
 import pickle
 from datetime import datetime
 from pathlib import Path
-
+import json as _json
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -214,6 +214,18 @@ def historical(ticker: str = "TCS.NS"):
         "data": df.to_dict(orient="records"),
     }
 
+
+@app.get("/drift", tags=["Monitoring"])
+def drift_summary():
+    """Return the latest drift_summary.json produced by drift.py."""
+    summary_path = _script_dir / "reports" / "drift_summary.json"
+    if not summary_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Drift summary not found. Run drift.py first."
+        )
+    with open(summary_path) as f:
+        return _json.load(f)
 
 if __name__ == "__main__":
     uvicorn.run("app:app", host="0.0.0.0", port=8080, reload=True)

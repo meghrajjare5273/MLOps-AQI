@@ -5,3 +5,4 @@ evidently
 dagshub
 mlflow
 huggingface_hub
+json
